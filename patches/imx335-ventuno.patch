@@ -1,0 +1,165 @@
+--- a/imx335.c
++++ b/imx335.c
+@@ -4,7 +4,7 @@
+  *
+  * Copyright (C) 2021 Intel Corporation
+  */
+-#include <linux/unaligned.h>
++#include <asm/unaligned.h>
+ 
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+@@ -92,6 +92,70 @@
+ 
+ #define IMX335_REG_ADBIT1		CCI_REG16_LE(0x341c)
+ 
++static bool skip_id_check = true;
++module_param(skip_id_check, bool, 0444);
++MODULE_PARM_DESC(skip_id_check, "warn instead of failing when reg 0x3912 is not 0x00");
++
++static unsigned int poweron_delay_us = 20000;
++module_param(poweron_delay_us, uint, 0644);
++
++static bool link_445;
++module_param(link_445, bool, 0444);
++MODULE_PARM_DESC(link_445, "use 445.5 MHz link (891 Mbps/lane) even if DT lists only 594 MHz");
++
++/*
++ * Input clock of the module oscillator, in MHz. Pi-style connectors carry no
++ * MCLK, so the sensor runs from its own crystal. Values other than 24 override
++ * the INCK registers (tables from the Zephyr imx335 driver, same 1188 Mbps/lane
++ * output). 74 means 74.25 MHz.
++ */
++static unsigned int inck_mhz = 24;
++module_param(inck_mhz, uint, 0644);
++MODULE_PARM_DESC(inck_mhz, "Module oscillator MHz: 6, 18, 24, 27 or 74 (74.25)");
++
++static const struct cci_reg_sequence inck_74mhz[] = {
++	{ IMX335_REG_BCWAIT_TIME, 0xb6 }, { IMX335_REG_CPWAIT_TIME, 0x7f },
++	{ IMX335_REG_INCLKSEL1, 0x0080 }, { IMX335_REG_INCLKSEL2, 0x03 },
++	{ IMX335_REG_INCLKSEL3, 0x68 }, { IMX335_REG_INCLKSEL4, 0x7f },
++};
++static const struct cci_reg_sequence inck_27mhz[] = {
++	{ IMX335_REG_BCWAIT_TIME, 0x42 }, { IMX335_REG_CPWAIT_TIME, 0x2e },
++	{ IMX335_REG_INCLKSEL1, 0x00b0 }, { IMX335_REG_INCLKSEL2, 0x02 },
++	{ IMX335_REG_INCLKSEL3, 0x8f }, { IMX335_REG_INCLKSEL4, 0x7e },
++};
++static const struct cci_reg_sequence inck_18mhz[] = {
++	{ IMX335_REG_BCWAIT_TIME, 0x2d }, { IMX335_REG_CPWAIT_TIME, 0x1f },
++	{ IMX335_REG_INCLKSEL1, 0x0084 }, { IMX335_REG_INCLKSEL2, 0x01 },
++	{ IMX335_REG_INCLKSEL3, 0x6b }, { IMX335_REG_INCLKSEL4, 0x7d },
++};
++static const struct cci_reg_sequence inck_6mhz[] = {
++	{ IMX335_REG_BCWAIT_TIME, 0x0f }, { IMX335_REG_CPWAIT_TIME, 0x0b },
++	{ IMX335_REG_INCLKSEL1, 0x00c6 }, { IMX335_REG_INCLKSEL2, 0x00 },
++	{ IMX335_REG_INCLKSEL3, 0xa0 }, { IMX335_REG_INCLKSEL4, 0x7c },
++};
++MODULE_PARM_DESC(poweron_delay_us, "settle time after releasing XCLR (us)");
++
++static const u16 imx335_diag_regs[] = {
++	0x3000, 0x3001, 0x3002, 0x3004, 0x3912, 0x3913, 0x3a01, 0x3030, 0x3034,
++};
++
++static void imx335_dump_regs(struct regmap *cci, struct device *dev,
++			     const char *when)
++{
++	char buf[192];
++	int i, n = 0;
++	u64 v;
++
++	for (i = 0; i < ARRAY_SIZE(imx335_diag_regs); i++) {
++		int r = cci_read(cci, CCI_REG8(imx335_diag_regs[i]), &v, NULL);
++
++		n += scnprintf(buf + n, sizeof(buf) - n, " %04x=%s%02llx",
++			       imx335_diag_regs[i], r ? "ERR" : "",
++			       r ? 0ULL : v);
++	}
++	dev_info(dev, "regs %s:%s\n", when, buf);
++}
++
+ /* Chip ID */
+ #define IMX335_REG_ID			CCI_REG8(0x3912)
+ #define IMX335_ID			0x00
+@@ -857,6 +921,25 @@
+ 		return ret;
+ 	}
+ 
++	if (inck_mhz != 24) {
++		const struct cci_reg_sequence *t;
++		unsigned int n;
++
++		switch (inck_mhz) {
++		case 74: t = inck_74mhz; n = ARRAY_SIZE(inck_74mhz); break;
++		case 27: t = inck_27mhz; n = ARRAY_SIZE(inck_27mhz); break;
++		case 18: t = inck_18mhz; n = ARRAY_SIZE(inck_18mhz); break;
++		case 6:  t = inck_6mhz;  n = ARRAY_SIZE(inck_6mhz);  break;
++		default:
++			dev_err(imx335->dev, "unsupported inck_mhz %u\n", inck_mhz);
++			return -EINVAL;
++		}
++		ret = cci_multi_reg_write(imx335->cci, t, n, NULL);
++		if (ret)
++			return ret;
++		dev_info(imx335->dev, "INCK override: %u MHz\n", inck_mhz);
++	}
++
+ 	/* Write sensor mode registers */
+ 	reg_list = &imx335->cur_mode->reg_list;
+ 	ret = cci_multi_reg_write(imx335->cci, reg_list->regs,
+@@ -897,6 +980,11 @@
+ 	/* Initial regulator stabilization period */
+ 	usleep_range(18000, 20000);
+ 
++	dev_info(imx335->dev, "streaming: %u lanes (lanemode %u), link freq bitmap 0x%lx\n",
++		 imx335->lane_mode == IMX335_2LANE ? 2 : 4, imx335->lane_mode,
++		 imx335->link_freq_bitmap);
++	imx335_dump_regs(imx335->cci, imx335->dev, "after stream start");
++
+ 	return 0;
+ }
+ 
+@@ -962,14 +1050,21 @@
+ 	int ret;
+ 	u64 val;
+ 
++	imx335_dump_regs(imx335->cci, imx335->dev, "at detect");
++
+ 	ret = cci_read(imx335->cci, IMX335_REG_ID, &val, NULL);
+ 	if (ret)
+ 		return ret;
+ 
+ 	if (val != IMX335_ID) {
+-		dev_err(imx335->dev, "chip id mismatch: %x!=%llx\n",
+-			IMX335_ID, val);
+-		return -ENXIO;
++		if (!skip_id_check) {
++			dev_err(imx335->dev, "chip id mismatch: %x!=%llx\n",
++				IMX335_ID, val);
++			return -ENXIO;
++		}
++		dev_warn(imx335->dev,
++			 "reg 0x3912 = 0x%llx (expected 0x%x), continuing (skip_id_check=1)\n",
++			 val, IMX335_ID);
+ 	}
+ 
+ 	return 0;
+@@ -1058,6 +1153,10 @@
+ 				       bus_cfg.nr_of_link_frequencies,
+ 				       link_freq, ARRAY_SIZE(link_freq),
+ 				       &imx335->link_freq_bitmap);
++	if (!ret && link_445) {
++		imx335->link_freq_bitmap = BIT(1);
++		dev_info(imx335->dev, "link_445: forcing 445.5 MHz link\n");
++	}
+ 
+ done_endpoint_free:
+ 	v4l2_fwnode_endpoint_free(&bus_cfg);
+@@ -1118,7 +1217,7 @@
+ 		goto error_reset;
+ 	}
+ 
+-	usleep_range(20, 22); /* T4 */
++	fsleep(max(poweron_delay_us, 20U)); /* T4, plus module LDO settle */
+ 
+ 	return 0;
+ 

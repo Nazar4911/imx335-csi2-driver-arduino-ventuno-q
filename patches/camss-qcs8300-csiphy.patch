@@ -1,0 +1,20 @@
+diff --git a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+index fc1c53f3b..d18cf61f6 100644
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-3ph-1-0.c
+@@ -602,6 +602,7 @@ static void csiphy_gen2_config_lanes(struct csiphy_device *csiphy,
+ 		array_size = ARRAY_SIZE(lane_regs_sdm845[0]);
+ 		break;
+ 	case CAMSS_8775P:
++	case CAMSS_8300:
+ 		r = &lane_regs_sa8775p[0];
+ 		array_size = ARRAY_SIZE(lane_regs_sa8775p);
+ 		num_arrays = 1;
+@@ -651,6 +652,7 @@ static bool csiphy_is_gen2(u32 version)
+ 	case CAMSS_8280XP:
+ 	case CAMSS_845:
+ 	case CAMSS_8775P:
++	case CAMSS_8300:
+ 		ret = true;
+ 		break;
+ 	}

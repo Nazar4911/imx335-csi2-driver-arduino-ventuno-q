@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+*.npz
+
+# build_install.sh output
+build/
+# board-specific files the dt/ scripts generate or copy
+dt/base.dtb
+dt/base.dts
+dt/*.dtbo
+dt/backup/
+*.raw
